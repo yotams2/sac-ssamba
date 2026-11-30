@@ -590,14 +590,16 @@ def load_ipd16_model(spec, device, template_ckpt=None):
     if spec == 'random':
         if template_ckpt is None:
             raise ValueError("'random' with --input_repr ipd16 needs an ipd16 checkpoint among --models (its stats)")
-        ds = ssamba_spatial.SSAMBASpatialDownstream(ckpt_path='random', frozen=True, fill='none', input_mode='ipd',
-                                                    n_stft_frames=NT, n_frames_override=NT)
         meta = ssamba_spatial.load_meta(template_ckpt)
+        mode = meta.get('input', 'ipd')  # 'ipd' (ipd16) or 'ipd3' (interaural only, 11-30): random init on the template's input
+        ds = ssamba_spatial.SSAMBASpatialDownstream(ckpt_path='random', frozen=True, fill='none', input_mode=mode,
+                                                    n_stft_frames=NT, n_frames_override=NT)
         for name in ('in_mean', 'in_std'):  # plain None attributes without a checkpoint: make them buffers
             delattr(ds, name)
-            ds.register_buffer(name, torch.tensor(meta[name]).view(1, 4, 1, 1))
+            ds.register_buffer(name, torch.tensor(meta[name]).view(1, ds.n_chans, 1, 1))
     else:
-        ds = ssamba_spatial.SSAMBASpatialDownstream(ckpt_path=spec, frozen=True, fill='none', input_mode='ipd',
+        mode = ssamba_spatial.load_meta(spec).get('input', 'ipd')
+        ds = ssamba_spatial.SSAMBASpatialDownstream(ckpt_path=spec, frozen=True, fill='none', input_mode=mode,
                                                     n_stft_frames=NT)
     return ds.to(device)
 
