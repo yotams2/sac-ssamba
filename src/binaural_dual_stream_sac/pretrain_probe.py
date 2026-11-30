@@ -418,6 +418,40 @@ class PretrainProbe:
         return self.evaluate(lambda task: lambda w: self._joint_spec_batch(js, w, task))
 
     @torch.no_grad()
+    def _stage2_spec_batch(self, js, wavs, task):
+        """js: stage-2 spectral encoder (SAC-SAR-SSL stage2_pretrain.py spec_encoder_*.pth: original mono SSAMBA
+        front end). Same 4.112-s windows and pooling as _joint_spec_batch. Input exactly as in pretraining
+        (stage2_pretrain.spec_input_raw: mid channel, DC removed, kaldi fbank 25 ms / 10 ms / 128 mel, zero frames up to
+        416, then (x - mean) / (2 std)). 8 frequency rows x 26 columns of 160 ms; only columns over real frames are
+        kept; SC2 = mean over rows and columns, SID / ER = the 8 row means concatenated [8 * D]. fp32."""
+        import math
+        s2 = js['s2']
+        enc = js['enc']
+        nfp, ntp = s2.SPEC_ROWS, s2.SPEC_COLS
+        out = []
+        for w in wavs:
+            w = w.to(self.device).float()  # [2, N]
+            n = w.shape[-1]
+            starts = list(range(0, n, IPD16_WIN))
+            if len(starts) > 1 and n - starts[-1] < IPD16_MIN_TAIL:
+                starts = starts[:-1]
+            acc, count = 0.0, 0
+            for st in starts:
+                raw, n_real = s2.spec_input_raw(w[:, st:st + IPD16_WIN].T.unsqueeze(0))  # (1, 1, 128, 416)
+                X = (raw - js['mean']) / (2.0 * js['std'])
+                h = enc._encode_with_mamba(X)[:, 1:].float()  # CLS dropped, frequency-major patches
+                ntr = min(ntp, math.ceil(n_real / 16))
+                acc = acc + h.reshape(1, nfp, ntp, -1)[:, :, :ntr].sum(2)  # (1, 8, D)
+                count += ntr
+            hm = acc / count
+            out.append(hm.mean(1) if task == 'sc2' else hm.reshape(1, -1))
+        return torch.cat(out)
+
+    def evaluate_stage2_spec(self, js):
+        js['enc'].eval()
+        return self.evaluate(lambda task: lambda w: self._stage2_spec_batch(js, w, task))
+
+    @torch.no_grad()
     def _joint_batch(self, jd, wavs, task):
         """jd: SAC-SAR-SSL joint_spatial.JointSpatialDownstream (A-concat or B fusion-on): both streams from the same
         shared STFT window, exactly as its SAR-SSL downstream path. Windows as _ipd16_batch. SC2 = per stream mean over
@@ -589,6 +623,21 @@ def load_joint_spec_model(spec, device, template_ckpt=None):
             'mean': float(meta['in_mean']), 'std': float(meta['in_std'])}
 
 
+def load_stage2_spec_model(spec, device, template_ckpt=None):
+    """Spectral encoder of SAC-SAR-SSL stage2_pretrain.py, built and loaded by stage2_spatial.load_stage2_spec.
+    'random' = same model untrained (seed 0), template_ckpt's input statistics."""
+    if SARSSL_CODE not in sys.path:
+        sys.path.append(SARSSL_CODE)
+    import stage2_pretrain as s2
+    import stage2_spatial
+    if spec == 'random':
+        if template_ckpt is None:
+            raise ValueError("'random' with --input_repr stage2_spec needs a spec_encoder checkpoint among --models")
+        spec = 'random:' + template_ckpt
+    enc, mean, std = stage2_spatial.load_stage2_spec(spec)
+    return {'enc': enc.to(device), 's2': s2, 'mean': mean, 'std': std}
+
+
 def _expand_models(specs):
     """Checkpoint paths / globs / 'random' / 'gramt[:model_id]' -> ordered list of specs."""
     def ckpt_key(p):
@@ -596,7 +645,7 @@ def _expand_models(specs):
         return (0, int(m.group(1)), p) if m else (1, 0, p)
     out = []
     for s in specs:
-        if s == 'random' or s.startswith('gramt') or ',' in s:
+        if s == 'random' or s.startswith('random:') or s.startswith('gramt') or ',' in s:
             out.append(s)
         else:
             paths = sorted(glob.glob(s), key=ckpt_key)
@@ -624,7 +673,7 @@ def main():
     p.add_argument('--iemocap_fold', type=int, default=1)
     p.add_argument('--emo_ref_per_class', type=int, default=250)
     p.add_argument('--batch_size', type=int, default=32)
-    p.add_argument('--input_repr', default='stft', choices=['stft', 'logmel', 'ipd16', 'joint_spec', 'joint_concat', 'joint_fusion'],
+    p.add_argument('--input_repr', default='stft', choices=['stft', 'logmel', 'ipd16', 'joint_spec', 'joint_concat', 'joint_fusion', 'stage2_spec'],
                    help='input of the SAC checkpoints; logmel needs --fbank_mean/--fbank_std; ipd16 = spatial SSAMBA '
                         '(SAC-SAR-SSL encoder_*.pth, binaural audio only)')
     p.add_argument('--fbank_mean', type=float, default=None)
@@ -642,6 +691,10 @@ def main():
         ipd16_template = next((s for s in _expand_models(args.models) if s != 'random' and not s.startswith('gramt')), None)
     if args.input_repr in ('joint_concat', 'joint_fusion') and args.audio != 'binaural':
         p.error(f'--input_repr {args.input_repr} needs --audio binaural')
+    if args.input_repr == 'stage2_spec':
+        if args.audio != 'binaural':
+            p.error('--input_repr stage2_spec needs --audio binaural')
+        ipd16_template = next((s for s in _expand_models(args.models) if s != 'random' and not s.startswith('gramt')), None)
     if args.input_repr == 'joint_spec':
         if args.audio != 'binaural':
             p.error('--input_repr joint_spec needs --audio binaural')
@@ -685,6 +738,9 @@ def main():
             torch.manual_seed(0)
             enc = joint_spatial.JointSpatialDownstream(spec, args.input_repr.split('_')[1]).to(device)
             row.update(probe.evaluate_joint(enc))
+        elif args.input_repr == 'stage2_spec':
+            enc = load_stage2_spec_model(spec, device, ipd16_template)
+            row.update(probe.evaluate_stage2_spec(enc))
         elif args.input_repr == 'joint_spec':
             enc = load_joint_spec_model(spec, device, ipd16_template)
             row.update(probe.evaluate_joint_spec(enc))
