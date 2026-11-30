@@ -9,10 +9,6 @@ three binaural (simulated) downstream tasks: Speech Commands v2, IEMOCAP ER, and
 - **Current status, open issues and results table: [TODO.md](TODO.md).** Read it first and keep it up to date
   (job ids, numbers, what's blocked).
 
-## Research journal
-
-Before submitting any training or eval job, and whenever results land, follow the research-journal skill. Never launch without a completed experiment card.
-
 ## History: two machines
 
 The project started on an **external RunAI server** (paths like `/storage/yotam/...`, `/storage/data/...`, L40 GPUs).
