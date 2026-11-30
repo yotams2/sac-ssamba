@@ -1,6 +1,6 @@
-# Sprint: "Unprivileged joint encoders", 30 Nov – ~13 Dec 2026
+# Sprint: "Unprivileged joint encoders", 30 Nov – 13 Dec 2026
 
-End date to confirm with Yotam. Set 2026-11-30 after the Bracha meeting. The previous sprint (16–30 Nov, joint
+Set 2026-11-30 after the Bracha meeting. The previous sprint (16–30 Nov, joint
 binaural SSAMBA / SwapSAC) is archived verbatim in [docs/log/2026-11.md](docs/log/2026-11.md); its distilled history is
 the Notion page "Work history and decision ladder: binaural SSAMBA, November 2026" (SAC Loss / Reports).
 
@@ -57,4 +57,4 @@ not developed further this sprint.
 
 ## Decision log (this sprint)
 
-- 11-30: sprint set (Yotam).
+- 11-30: sprint set (Yotam). End date 13 Dec confirmed. Stage 1 on hold until Yotam says go.
