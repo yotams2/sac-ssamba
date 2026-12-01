@@ -42,7 +42,7 @@ not developed further this sprint.
 - 1.5-pt noise threshold for speech probes. Note: seed noise on SC2 may be ~2 pts (10-ep SwapSAC seeds: 24.7 vs 22.1);
   the reference seed-2 run measures it.
 - Never shorten eval time limits.
-- Max 2 GPU training jobs; evals at nice 100.
+- ~~Max 2 GPU training jobs~~ (dropped 12-01, Yotam): no job cap, but stay mindful of fairshare and priority (prefer short, decisive jobs); evals at nice 100.
 - Dry run + config diff before every launch.
 - Pre-register pass rules before results land.
 
@@ -58,3 +58,9 @@ not developed further this sprint.
 ## Decision log (this sprint)
 
 - 11-30: sprint set (Yotam). End date 13 Dec confirmed. Stage 1 on hold until Yotam says go.
+- Update 2026-11-30: Yotam's two-stage brief (15:34) lifts the stage-1 hold; stage 2 = S2a / S2b (± HSIC), 10 ep, unpaired-4s v1, frozen ipd16_sac. Cards EXP-20261130-stage1profile / -stage2 drafted.
+- Update 2026-11-30 evening (Yotam): stage 2 waits for a truly spatial encoder (ipd16_sac carries speech via log|L|; S2a/S2b parked, code committed). RQ1 now includes "spatial-only": interaural-only encoder (ILD + cos/sin IPD), A1 + SAC / A2 no SAC, 30 ep (card EXP-20261130-interaural, pass rule in RUNS.md Decisions). Later: channel-swap SAC; second seed of the winning arm.
+- Update 2026-12-01: "Max 2 GPU training jobs" rule dropped (Yotam); evals stay at nice 100.
+- Update 2026-12-01 evening (Yotam): RQ3 answered without the isolating variant (skipped). The mono-matching front end (specmono10) gave SC2 14.8 → 18.8 but stays below the log-mel floor (29.3), and SID again falls below random init (29.0 vs 35.1). The limit is the masked-reconstruction objective on ~14 h of data, not the tokens. Next spatial idea, proposal only: "reverse stage 2" (ipd16 + SAC + HSIC to frozen WavLM), results/analysis/reverse_stage2/README.md.
+- Update 2026-12-01 late (Yotam): **RQ3 now tests the spectral OBJECTIVE, not the tokens.** Same backbone / front end / data / 10 ep / schedule as specmono10; only the objective changes: C1 MAE-style (mask 0.8, visible-only encoder, 8 x 512 decoder), C2 HuBERT iteration 1 (k-means 100 on MFCC frames). Win rule pre-registered (RUNS.md Decisions 12-01): SC2 >= specmono10 + 3 with SID / ER within 1.5. C3 (frame-level SAC, soft C2) only after C2 sets the bar. Reverse stage 2 stays a proposal.
+- Update 2026-12-01 23:15 (Yotam): standing rule changed (no GPU-job cap; mind fairshare; dry run + config diff before every training launch still applies). C1 seed 2 launched; C2 seed 2 if C2 beats C1 or clears the rule clearly; C3 parked until C1 and C2 both have 2 seeds. Reverse stage 2 approved: (a) WavLM room check now, (b) 10-ep fine-tune of ipd16_sac with CKA to WavLM L5 / L13 as the go/no-go, (c) 30-ep from scratch only if (b) works. Interaural pilot closed.
