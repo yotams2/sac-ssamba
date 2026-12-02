@@ -19,6 +19,12 @@ gradients, pooled the way the downstream heads pool, and these metrics are compu
 
 Features are standardised with the reference-set mean/std before any metric.
 
+Which clips each audio mode draws (draw_subsets; seed 0, one generator, order SC2 -> SID -> IEMOCAP):
+  binaural / binaural_mid / binaural_left  the spatial manifests (binaural wavs; _mid / _left collapse to 1 channel).
+  mono  SC2 from the mono SC2 lists (its own draw); SID and IEMOCAP = exactly the binaural draw (same speakers,
+        utterances, labels and order, repeated query utterances kept), mapped to the original clean files; asserted.
+        (Before 2026-12-02 18:45 mono SID / IEMOCAP drew different speakers / references: not comparable.)
+
 How each task embeds a clip (mirrors the downstream code):
   SC2  run_amba.py BinauralSACClassifier, ft_avgtok, pool_real_time_only=True:
        STFT of the 1 s clip, frames zero-padded to 1024; mean of the 768-d tokens over the
@@ -94,8 +100,8 @@ def _sc2_subset(json_path, mid_to_idx, per_class, rng):
 
 
 def _sid_subsets(train_json, test_json, n_speakers, n_ref, n_query, rng, wav_of=None):
-    """wav_of(entry) -> wav path; default the entry's own (binaural) wav. Mono uses the original file
-    (orig_rel_path), so mono and binaural probes see the same utterances."""
+    """wav_of(entry) -> wav path; default the entry's own (binaural) wav. NOTE: the draw sorts the mapped paths, so a
+    wav_of changes which utterances are picked; draw_subsets therefore draws on binaural paths and maps afterwards."""
     def group(path):
         g = defaultdict(list)
         for d in _read_json(path):
@@ -118,7 +124,8 @@ def _sid_subsets(train_json, test_json, n_speakers, n_ref, n_query, rng, wav_of=
 def _iemocap_subsets(manifest_dir, meta_dir, fold, ref_per_class, rng, mono_root=None):
     """s3prl emotion split (meta_data/Session<fold>): train -> reference, test -> query (all of it).
     Binaural: wavs come from the binaural manifests, matched on orig_rel_path as in s3prl emotion/dataset.py.
-    Mono (mono_root = IEMOCAP_full_release dir): the original wav at <mono_root>/<path>, as the s3prl mono runs."""
+    Mono (mono_root = IEMOCAP_full_release dir): the original wav at <mono_root>/<path>, as the s3prl mono runs.
+    NOTE: mono_root changes the sort order and so the reference draw; draw_subsets draws binaural and maps instead."""
     rel2wav = {}
     if mono_root is None:
         for split in ('pretrain', 'preval', 'pretest'):
@@ -149,6 +156,104 @@ def _iemocap_subsets(manifest_dir, meta_dir, fold, ref_per_class, rng, mono_root
         ref += items[:ref_per_class]
     return ref, test, len(class_dict)
 
+
+
+def _iemocap_manifest_dir(data_root, iemocap_manifest_dir):
+    if iemocap_manifest_dir is None:
+        v2 = os.path.join(data_root, 'IEMOCAP', 'simu_v2', 'manifests')
+        iemocap_manifest_dir = v2 if os.path.isdir(v2) else data_root
+    return iemocap_manifest_dir
+
+
+def draw_subsets(data_root, label_csv, tasks, audio, seed, sc2_per_class, sid_speakers, sid_ref, sid_query,
+                 iemocap_manifest_dir, iemocap_meta_dir, iemocap_fold, emo_ref_per_class):
+    """The probe subsets, {task: (reference [(path, label)], query [(path, label)], n_classes)}; no audio is read.
+
+    One generator random.Random(seed), consumed in the order SC2 -> SID -> IEMOCAP.
+      binaural, binaural_mid, binaural_left: SC2 from the spatial SC2 lists, SID from the VoxCeleb1 spatial
+        pretrain (reference) / pretest (query) manifests, IEMOCAP reference from the fold's train list; binaural wavs.
+      mono: SC2 from the mono SC2 lists (its own draw, first on the generator: unchanged by the 12-02 fix).
+        SID and IEMOCAP are EXACTLY the binaural draw (a second generator with the same seed is advanced through
+        the spatial SC2 lists, as in binaural mode), each chosen entry mapped to its original clean file
+        (VoxCeleb1 wav/<orig_rel_path>, IEMOCAP_full_release/<path>). Repeated query utterances are kept, as in
+        binaural. Asserted against the binaural draw; fails loudly otherwise.
+    Before 2026-12-02 18:45 mono SID / IEMOCAP shared the generator with the mono SC2 draw (different lists), so they
+    picked different speakers (73 / 200 shared) and IEMOCAP references: mono SID / ER numbers before then are not
+    comparable to binaural ones (SAC-SAR-SSL-results decisions 17:47 / 18:45)."""
+    rng = random.Random(seed)
+    mono = os.path.join(data_root, 'mono')
+    jobs = {}
+    spatial_sc2 = (os.path.join(data_root, 'speechcommands_spatial_pretrain.json'),
+                   os.path.join(data_root, 'speechcommands_spatial_pretest.json'))
+    if 'sc2' in tasks:
+        with open(label_csv) as f:
+            mid_to_idx = {row['mid']: int(row['index']) for row in csv.DictReader(f)}
+        if audio == 'mono':
+            sc2_ref = os.path.join(mono, 'speechcommands_datafiles', 'speechcommand_train_data.json')
+            sc2_query = os.path.join(mono, 'speechcommands_datafiles', 'speechcommand_eval_data.json')
+        else:
+            sc2_ref, sc2_query = spatial_sc2
+        jobs['sc2'] = (_sc2_subset(sc2_ref, mid_to_idx, sc2_per_class, rng),
+                       _sc2_subset(sc2_query, mid_to_idx, sc2_per_class, rng),
+                       len(mid_to_idx))
+    if audio == 'mono':  # SID / ER: the binaural generator state (advanced through the spatial SC2 lists)
+        rng = random.Random(seed)
+        if 'sc2' in tasks:
+            for j in spatial_sc2:
+                _sc2_subset(j, mid_to_idx, sc2_per_class, rng)
+    if 'sid' in tasks:
+        vox = (os.path.join(data_root, 'voxceleb1_spatial_pretrain.json'), os.path.join(data_root, 'voxceleb1_spatial_pretest.json'))
+        ref, query, n = _sid_subsets(*vox, sid_speakers, sid_ref, sid_query, rng)
+        if audio == 'mono':
+            rel = {d['wav']: d['orig_rel_path'] for j in vox for d in _read_json(j)}
+            to_clean = lambda items: [(os.path.join(mono, 'voxceleb1', 'wav', rel[p]), y) for p, y in items]
+            ref, query = to_clean(ref), to_clean(query)
+        jobs['sid'] = (ref, query, n)
+    if 'iemocap' in tasks:  # built last, so adding it leaves the sc2 / sid subsets unchanged
+        mdir = _iemocap_manifest_dir(data_root, iemocap_manifest_dir)
+        ref, query, n = _iemocap_subsets(mdir, iemocap_meta_dir, iemocap_fold, emo_ref_per_class, rng)
+        if audio == 'mono':
+            root = os.path.join(mono, 'data', 'IEMOCAP_audio_only', 'IEMOCAP_full_release')
+            rel = {d['wav']: d['orig_rel_path'] for split in ('pretrain', 'preval', 'pretest')
+                   for d in _read_json(os.path.join(mdir, f'iemocap_spatial_{split}.json'))}
+            to_clean = lambda items: [(os.path.join(root, rel[p]), y) for p, y in items]
+            ref, query = to_clean(ref), to_clean(query)
+        jobs['iemocap'] = (ref, query, n)
+    if audio == 'mono' and ({'sid', 'iemocap'} & set(tasks)):
+        binaural = draw_subsets(data_root, label_csv, tasks, 'binaural', seed, sc2_per_class, sid_speakers, sid_ref,
+                                sid_query, iemocap_manifest_dir, iemocap_meta_dir, iemocap_fold, emo_ref_per_class)
+        _assert_mono_matches_binaural(jobs, binaural, data_root, iemocap_manifest_dir)
+    return jobs
+
+
+def subset_ids(jobs, data_root, iemocap_manifest_dir=None):
+    """{task: (reference ids, query ids)} for sid / iemocap, id = (utterance orig_rel_path, label), whatever the audio."""
+    mono = os.path.join(data_root, 'mono')
+    vox_rel = {d['wav']: d['orig_rel_path'] for j in ('voxceleb1_spatial_pretrain.json', 'voxceleb1_spatial_pretest.json')
+               for d in _read_json(os.path.join(data_root, j))}
+    mdir = _iemocap_manifest_dir(data_root, iemocap_manifest_dir)
+    emo_rel = {d['wav']: d['orig_rel_path'] for split in ('pretrain', 'preval', 'pretest')
+               for d in _read_json(os.path.join(mdir, f'iemocap_spatial_{split}.json'))}
+    roots = {'sid': (os.path.join(mono, 'voxceleb1', 'wav') + '/', vox_rel),
+             'iemocap': (os.path.join(mono, 'data', 'IEMOCAP_audio_only', 'IEMOCAP_full_release') + '/', emo_rel)}
+    out = {}
+    for task in ('sid', 'iemocap'):
+        if task not in jobs:
+            continue
+        root, rel = roots[task]
+        uid = lambda p: p[len(root):] if p.startswith(root) else rel[p]
+        out[task] = tuple([(uid(p), y) for p, y in items] for items in jobs[task][:2])
+    return out
+
+
+def _assert_mono_matches_binaural(jobs, binaural, data_root, iemocap_manifest_dir=None):
+    """Fail loudly unless the mono SID / IEMOCAP utterance ids (and labels, order) equal the binaural draw's."""
+    got, want = subset_ids(jobs, data_root, iemocap_manifest_dir), subset_ids(binaural, data_root, iemocap_manifest_dir)
+    for task in want:
+        for part, g, w in zip(('reference', 'query'), got[task], want[task]):
+            if g != w:
+                bad = next((i for i, (a, b) in enumerate(zip(g, w)) if a != b), min(len(g), len(w)))
+                raise AssertionError(f'mono {task} {part} != binaural draw: {len(g)} vs {len(w)} items, first mismatch at {bad}')
 
 def _load_wav(path, max_samples, channels=2):
     wav, sr = torchaudio.load(remap_wav_path(path))
@@ -227,9 +332,9 @@ class PretrainProbe:
                  iemocap_manifest_dir=None, iemocap_meta_dir=DEFAULT_IEMOCAP_META, iemocap_fold=1, emo_ref_per_class=250,
                  batch_size=32, seed=0, device='cuda', num_threads=8,
                  input_repr='stft', fbank_mean=None, fbank_std=None, audio='binaural'):
-        """audio='mono': the mono downstream sources (SC2 mono json lists, original VoxCeleb1 / IEMOCAP wavs, one
-        channel) for the mono SSAMBA models; needs input_repr='logmel'. SID and IEMOCAP pick the same utterances
-        as the binaural probe (same seed and lists); SC2 draws from the mono train / eval lists."""
+        """audio='mono': clean downstream audio, one channel, for the mono SSAMBA models; needs input_repr='logmel'.
+        Subsets: see draw_subsets (SC2 from the mono lists; SID / ER = exactly the binaural draw, mapped to the
+        original clean files, asserted)."""
         # audio='binaural_mid' / 'binaural_left': the binaural downstream sets (same subsets as 'binaural'), collapsed
         # to one channel ((L+R)/2 or L) for the mono SSAMBA models: mono model, binaural (reverberant) audio.
         data_root = data_root or os.environ.get('SAC_DATA_ROOT', DEFAULT_DATA_ROOT)
@@ -244,34 +349,8 @@ class PretrainProbe:
         self.input_repr, self.fbank_mean, self.fbank_std = input_repr, fbank_mean, fbank_std
         self.sets = {}
         t0 = time.time()
-        rng = random.Random(seed)
-        mono = os.path.join(data_root, 'mono')
-        jobs = {}
-        if 'sc2' in tasks:
-            with open(label_csv) as f:
-                mid_to_idx = {row['mid']: int(row['index']) for row in csv.DictReader(f)}
-            if audio == 'mono':
-                sc2_ref = os.path.join(mono, 'speechcommands_datafiles', 'speechcommand_train_data.json')
-                sc2_query = os.path.join(mono, 'speechcommands_datafiles', 'speechcommand_eval_data.json')
-            else:
-                sc2_ref = os.path.join(data_root, 'speechcommands_spatial_pretrain.json')
-                sc2_query = os.path.join(data_root, 'speechcommands_spatial_pretest.json')
-            jobs['sc2'] = (_sc2_subset(sc2_ref, mid_to_idx, sc2_per_class, rng),
-                           _sc2_subset(sc2_query, mid_to_idx, sc2_per_class, rng),
-                           len(mid_to_idx))
-        if 'sid' in tasks:
-            wav_of = (lambda d: os.path.join(mono, 'voxceleb1', 'wav', d['orig_rel_path'])) if audio == 'mono' else None
-            jobs['sid'] = _sid_subsets(os.path.join(data_root, 'voxceleb1_spatial_pretrain.json'),
-                                       os.path.join(data_root, 'voxceleb1_spatial_pretest.json'),
-                                       sid_speakers, sid_ref, sid_query, rng, wav_of=wav_of)
-        if 'iemocap' in tasks:  # built last, so adding it leaves the sc2 / sid subsets unchanged
-            if iemocap_manifest_dir is None:
-                v2 = os.path.join(data_root, 'IEMOCAP', 'simu_v2', 'manifests')
-                iemocap_manifest_dir = v2 if os.path.isdir(v2) else data_root
-            mono_root = (os.path.join(mono, 'data', 'IEMOCAP_audio_only', 'IEMOCAP_full_release')
-                         if audio == 'mono' else None)
-            jobs['iemocap'] = _iemocap_subsets(iemocap_manifest_dir, iemocap_meta_dir, iemocap_fold, emo_ref_per_class,
-                                               rng, mono_root=mono_root)
+        jobs = draw_subsets(data_root, label_csv, tasks, audio, seed, sc2_per_class, sid_speakers, sid_ref, sid_query,
+                            iemocap_manifest_dir, iemocap_meta_dir, iemocap_fold, emo_ref_per_class)
         unknown = set(tasks) - set(jobs)
         if unknown:
             raise ValueError(f'unknown probe tasks: {sorted(unknown)} (choose from sc2, sid, iemocap)')
