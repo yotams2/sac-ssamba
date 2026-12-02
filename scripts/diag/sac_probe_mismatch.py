@@ -136,7 +136,11 @@ def main():
 	ap.add_argument('--out', required=True)
 	ap.add_argument('--runs', default=','.join(RUNS))
 	ap.add_argument('--audio', default='binaural_mid', choices=['binaural_mid', 'mono'])
+	ap.add_argument('--extra', nargs='*', default=[], help='name=<run dir> (args.pkl + models/audio_model.final.pth), e.g. '
+					'official_ssamba_prep.py outputs; added to RUNS (12-02)')
 	args = ap.parse_args()
+	for e in args.extra:
+		k, v = e.split('=', 1); RUNS[k] = v
 	dev = 'cuda'
 	first = RUNS['sac_eg18_s1'] + '/models/audio_model.final.pth'
 	with open(os.path.join(RUNS['sac_eg18_s1'], 'args.pkl'), 'rb') as f:
